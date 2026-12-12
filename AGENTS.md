@@ -33,6 +33,7 @@ blindly.
 | Condition | Read |
 |--------|--------|
 | Generating or modifying C# code | `docs/csharp-formatting-rules-for-ai-agents.md` |
+| Looking up C# symbols, references, callers, or dependencies from any mod or project | `tools/CodeNav/AGENTS.md` |
 | Modifying Timberborn C# behavior, general mod integration, non-building gameplay data, or package metadata not covered by a more specific route | `docs/timberborn-modding-rules-for-ai-agents.md` and `docs/agent-knowledge/Timberborn-Repository-Validation-Operational-Knowledge-v1.md` |
 | Creating or modifying building blueprints, building TemplateCollections, block layouts, entrances, construction states, placement, or building colliders | `docs/agent-knowledge/Timberborn-Buildings-Operational-Knowledge-v1.md` and `docs/agent-knowledge/Timberborn-Repository-Validation-Operational-Knowledge-v1.md` |
 | Adding or modifying player-facing text, localization keys or files, localized UI strings, or `ILoc` usage | `docs/agent-knowledge/Timberborn-Localization-Operational-Knowledge-v1.md` and `docs/agent-knowledge/Timberborn-Repository-Validation-Operational-Knowledge-v1.md` |
@@ -257,6 +258,10 @@ Use a mod-specific `AGENTS.md` for rules that apply only to one mod, such as:
 - public API compatibility notes,
 - known pitfalls of that mod,
 - mod-specific localization or UI conventions.
+
+Use a tool-local `AGENTS.md` for agent workflows specific to using or maintaining that tool. When agents need the
+workflow outside the tool directory, route the relevant task here in the root table. Do not rely on directory
+inheritance or require a general README for routine use.
 
 Keep repository-wide rules in this root `AGENTS.md` or in files under `docs/`.
 
