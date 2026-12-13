@@ -236,18 +236,24 @@ say "be careful". The goal is not blame. The goal is to make future rule-followi
 
 ## Rule scope and local AGENTS.md files
 
-This root `AGENTS.md` defines repository-wide rules.
+This root `AGENTS.md` defines repository-wide rules and is the entry point for agent workflows. Route agents
+through the applicable `AGENTS.md` files and the references they link, never through a README. Read a README
+only when the file itself is the subject of the task, such as reviewing or editing it.
+
+Keep each README a short overview for people: what the directory contains, what it is for, and where to find
+more detail if needed. Put detailed human instructions in separate guides. Do not require people to read
+`AGENTS.md` or other agent instructions to set up, use, or understand the project.
 
 Individual mods may also have their own `AGENTS.md` files. This is encouraged when rules apply only to that mod, its
 package layout, release process, tests, public API, or known pitfalls.
 
-When working inside a specific mod:
+When working inside a mod or tool:
 
 1. Read this root `AGENTS.md`.
-2. Check the mod directory and relevant parent directories for additional `AGENTS.md` files.
+2. Check the target directory and relevant parent directories for additional `AGENTS.md` files.
 3. Follow the most specific applicable rules for files in that scope.
 
-Local `AGENTS.md` files may add or narrow rules for their mod. They should not weaken repository-wide safety rules,
+Local `AGENTS.md` files may add or narrow rules for their scope. They should not weaken repository-wide safety rules,
 generated-reference rules, localization requirements, release stop conditions, or explicit user instructions.
 
 Use a mod-specific `AGENTS.md` for rules that apply only to one mod, such as:
@@ -261,7 +267,7 @@ Use a mod-specific `AGENTS.md` for rules that apply only to one mod, such as:
 
 Use a tool-local `AGENTS.md` for agent workflows specific to using or maintaining that tool. When agents need the
 workflow outside the tool directory, route the relevant task here in the root table. Do not rely on directory
-inheritance or require a general README for routine use.
+inheritance.
 
 Keep repository-wide rules in this root `AGENTS.md` or in files under `docs/`.
 
