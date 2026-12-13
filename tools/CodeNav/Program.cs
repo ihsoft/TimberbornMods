@@ -14,8 +14,16 @@ static class Program {
         root = Path.GetFullPath(path);
         args = rest;
       }
-      MSBuildLocator.RegisterDefaults();
       using var app = new Navigation(root);
+      if (args is ["server"]) {
+        MSBuildLocator.RegisterDefaults();
+        await app.RunServerAsync();
+        return 0;
+      }
+      if (args is ["server-info"] or ["server-stop"]) {
+        Console.WriteLine(await app.ControlAsync(args[0] == "server-stop"));
+        return 0;
+      }
       if (args is ["mcp"]) {
         await app.ServeAsync();
         return 0;

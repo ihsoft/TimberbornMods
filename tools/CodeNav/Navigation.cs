@@ -14,6 +14,9 @@ sealed class Navigation : IDisposable {
       CodeNav [--root WORKTREE] OP [Type[.Member]] [--project NAME] [--limit 1..200] [--offset N]
       status | diagnostics | def | refs | impact | callers | callees | implementations | overrides | hierarchy
       game-source | patches | bindings | batch (one JSON query per line) | mcp (stdio)
+      Queries share a local server per checkout. It exits after 15 idle minutes by default.
+      server-info (PID and memory) | server-stop (finish pending queries and exit) | server (foreground)
+      Set CODENAV_IDLE_SECONDS (1..86400) before startup to change the timeout. Stop before upgrading.
 
       Search mod projects in AllMods.sln by default. Use status to list projects, including tests and tools.
       Qualify ambiguous types with their namespace. Omit the symbol for status and diagnostics.
@@ -26,7 +29,8 @@ sealed class Navigation : IDisposable {
   static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) {
       Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
   };
-  readonly SolutionSession _session;
+  readonly SharedServer _server;
+  readonly string _root;
   readonly SemaphoreSlim _gate = new(1);
 
   /// <summary>Bind all queries to a single, trusted Git worktree containing AllMods.sln.</summary>
@@ -44,33 +48,54 @@ sealed class Navigation : IDisposable {
         || !File.Exists(Path.Combine(root, "AllMods.sln"))) {
       throw new ArgumentException("Expected an exact Git worktree root with AllMods.sln.");
     }
-    _session = new SolutionSession(root);
+    _root = Path.TrimEndingDirectorySeparator(root);
+    _server = new SharedServer(_root);
   }
 
-  /// <summary>Serialize queries and return a bounded JSON page or an error without stale rows.</summary>
+  /// <summary>Own the only Roslyn workspace for this worktree until shutdown or idle expiry.</summary>
+  public async Task RunServerAsync() {
+    using var session = new SolutionSession(_root);
+    await _server.ListenAsync((line, token) => ExecuteAsync(session, line, token));
+  }
+
+  /// <summary>Inspect or gracefully stop an existing server without starting one.</summary>
+  public Task<string> ControlAsync(bool stop) => _server.ControlAsync(stop);
+
+  /// <summary>Forward CLI, batch and MCP queries to the same process.</summary>
   public async Task<(bool Ok, string Json)> RunAsync(Query query, CancellationToken token = default) {
+    try {
+      var json = await _server.QueryAsync(JsonSerializer.Serialize(query, Json), token);
+      using var result = JsonDocument.Parse(json);
+      return (result.RootElement.GetProperty("state").GetString() != "error", json);
+    } catch (Exception ex) when (ex is not OperationCanceledException) {
+      return (false, Error(ex));
+    }
+  }
+
+  async Task<string> ExecuteAsync(SolutionSession session, string line, CancellationToken token) {
     await _gate.WaitAsync(token);
     try {
+      var query = JsonSerializer.Deserialize<Query>(line, Json) ?? throw new JsonException("Missing query.");
       if (query.Limit is < 1 or > 200 || query.Offset < 0) {
         throw new ArgumentException("Expected limit 1..200 and nonnegative offset.");
       }
       var timer = Stopwatch.StartNew();
-      var solution = await _session.RefreshAsync(token);
+      var solution = await session.RefreshAsync(token);
       var search = new SymbolSearch(solution, query);
       var rows = (await search.ExecuteAsync(token)).Distinct().Order(StringComparer.Ordinal).ToArray();
-      var game = _session.Game;
-      _session.Verify();
-      var warnings = _session.Warnings;
+      var game = session.Game;
+      session.Verify();
+      var warnings = session.Warnings;
       var result = new {
           state = warnings.Length == 0 ? "current" : "partial",
-          root = _session.Root, game, projects = solution.ProjectIds.Count,
+          root = session.Root, game, projects = solution.ProjectIds.Count, serverPid = Environment.ProcessId,
           scope = query.Op == "status" ? "solution" : query.Project ?? "mods",
-          refresh = _session.Action, ms = timer.ElapsedMilliseconds, total = rows.Length,
+          refresh = session.Action, ms = timer.ElapsedMilliseconds, total = rows.Length,
           rows = rows.Skip(query.Offset).Take(query.Limit), warnings = warnings.Take(4),
       };
-      return (true, JsonSerializer.Serialize(result, Json));
-    } catch (Exception ex) when (ex is not OperationCanceledException) {
-      return (false, Error(ex));
+      return JsonSerializer.Serialize(result, Json);
+    } catch (Exception ex) {
+      return Error(ex);
     } finally {
       _gate.Release();
     }
@@ -126,8 +151,5 @@ sealed class Navigation : IDisposable {
   }
 
   /// <inheritdoc/>
-  public void Dispose() {
-    _session.Dispose();
-    _gate.Dispose();
-  }
+  public void Dispose() => _gate.Dispose();
 }

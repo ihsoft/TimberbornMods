@@ -4,8 +4,35 @@ $PSNativeCommandUseErrorActionPreference = $true
 $dll = (Resolve-Path "$PSScriptRoot/bin/Debug/net10.0/CodeNav.dll").Path
 $temp = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
 $root = [IO.Directory]::CreateTempSubdirectory('CodeNav-').FullName
-$server = [Diagnostics.Process]::new()
+$server = $null
 $script:id = 0
+
+function Start-NavClient([string] $Operation, [string] $Target = $root, [int] $Idle = 60) {
+    $client = [Diagnostics.Process]::new()
+    $client.StartInfo.FileName = 'dotnet'
+    foreach ($arg in @($dll, '--root', $Target, $Operation)) {
+        $client.StartInfo.ArgumentList.Add($arg)
+    }
+    $client.StartInfo.UseShellExecute = $false
+    $client.StartInfo.CreateNoWindow = $true
+    $client.StartInfo.RedirectStandardInput = $true
+    $client.StartInfo.RedirectStandardOutput = $true
+    $client.StartInfo.Environment['CODENAV_IDLE_SECONDS'] = "$Idle"
+    [void]$client.Start()
+    return $client
+}
+
+function Receive-NavResult($Client) {
+    try {
+        $output = $Client.StandardOutput.ReadToEndAsync()
+        if (!$Client.WaitForExit(90000)) { throw 'CLI timed out' }
+        $json = $output.WaitAsync([TimeSpan]::FromSeconds(5)).GetAwaiter().GetResult()
+        if ($Client.ExitCode -ne 0) { throw "CLI failed $json" }
+        return $json | ConvertFrom-Json
+    } finally {
+        $Client.Dispose()
+    }
+}
 
 function Invoke-NavRpc([string] $Method, [hashtable] $Parameters, [switch] $Notify) {
     $request = @{ jsonrpc = '2.0'; method = $Method; params = $Parameters }
@@ -24,6 +51,7 @@ function Invoke-NavRpc([string] $Method, [hashtable] $Parameters, [switch] $Noti
 function Assert-NavQuery($Arguments, $ExpectedCount, $Refresh, $Text = '') {
     $reply = Invoke-NavRpc 'tools/call' @{ name = 'timberborn_code'; arguments = $Arguments }
     $value = $reply.content[0].text | ConvertFrom-Json
+    if ($workerId -and $ExpectedCount -ge 0 -and $value.serverPid -ne $workerId) { throw 'MCP used another worker' }
     if ($ExpectedCount -eq -1) {
         if ($reply.isError -and $value.state -eq 'error' -and $value.error.Contains($Text)) { return }
     } elseif ($value.state -eq 'current' -and $value.total -eq $ExpectedCount -and $value.refresh -eq $Refresh -and
@@ -56,15 +84,7 @@ try {
     dotnet new sln -n AllMods --format sln -o $root
     dotnet sln "$root/AllMods.sln" add "$root/First/First.csproj" "$root/Second/Second.csproj"
     dotnet restore "$root/AllMods.sln" -p:NuGetAudit=false
-    $server.StartInfo.FileName = 'dotnet'
-    foreach ($arg in @($dll, '--root', $root, 'mcp')) {
-        $server.StartInfo.ArgumentList.Add($arg)
-    }
-    $server.StartInfo.UseShellExecute = $false
-    $server.StartInfo.CreateNoWindow = $true
-    $server.StartInfo.RedirectStandardInput = $true
-    $server.StartInfo.RedirectStandardOutput = $true
-    $started = $server.Start()
+    $server = Start-NavClient mcp
     $init = Invoke-NavRpc 'initialize' @{
         protocolVersion = '2025-06-18'
         capabilities = @{}
@@ -74,11 +94,30 @@ try {
     Invoke-NavRpc 'notifications/initialized' @{} -Notify
     $tool = (Invoke-NavRpc 'tools/list' @{}).tools[0]
     if ($tool.name -ne 'timberborn_code' -or !$tool.inputSchema.properties.op) { throw 'Wrong tool schema' }
-    Assert-NavQuery @{ op = 'def'; symbol = 'Before' } 2 reload
+    if ((Receive-NavResult (Start-NavClient server-info)).state -ne 'offline') { throw 'Unexpected eager startup' }
+    $clients = 1..3 | ForEach-Object { Start-NavClient status }
+    $results = $clients | ForEach-Object { Receive-NavResult $_ }
+    $workerId = $results[0].serverPid
+    if (!$workerId -or ($results.serverPid | Sort-Object -Unique).Count -ne 1 -or
+        (($results.refresh | Sort-Object) -join ',') -ne 'reload,reuse,reuse') {
+        throw "Cold clients did not share one load $($results | ConvertTo-Json -Depth 5)"
+    }
+    $other = Join-Path $root 'OtherCheckout'
+    git init --quiet $other
+    Copy-Item "$root/AllMods.sln" $other
+    if ((Receive-NavResult (Start-NavClient server-info $other)).state -ne 'offline') { throw 'Root collision' }
+    Assert-NavQuery @{ op = 'def'; symbol = 'Before' } 2 reuse
     $stamp = [IO.File]::GetLastWriteTimeUtc($shared)
     Set-Content $shared 'public class Edited {}'
     [IO.File]::SetLastWriteTimeUtc($shared, $stamp)
     Assert-NavQuery @{ op = 'def'; symbol = 'Edited' } 2 'updated 1'
+    $batch = Start-NavClient batch
+    $batch.StandardInput.WriteLine('{"op":"def","symbol":"Edited"}')
+    $batch.StandardInput.Close()
+    $answer = Receive-NavResult $batch
+    if ($answer.serverPid -ne $workerId -or $answer.total -ne 2 -or $answer.refresh -ne 'reuse') {
+        throw 'Batch missed the shared update'
+    }
     Assert-NavQuery @{ op = 'def'; symbol = 'Before' } -1 '' 'No symbol'
     Assert-NavQuery @{ op = 'def'; symbol = 'Edited'; project = 'Second' } 1 reuse 'Second'
     $extra = "$root/First/Extra.cs"
@@ -101,13 +140,37 @@ try {
     Set-Content $shared 'public class Edited {}'
     Assert-NavQuery @{ op = 'diagnostics' } 0 'updated 1'
     Assert-NavQuery @{ op = 'diagnostics' } 0 reuse
-    Write-Output 'CodeNav MCP and refresh checks passed.'
+    $worker = Get-Process -Id $workerId
+    $stop = Receive-NavResult (Start-NavClient server-stop)
+    if ($stop.serverPid -ne $workerId -or !$worker.WaitForExit(10000)) { throw 'Shutdown failed' }
+    $short = Receive-NavResult (Start-NavClient status $root 3)
+    if ($short.refresh -ne 'reload') { throw 'Server did not restart' }
+    $worker = Get-Process -Id $short.serverPid
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (!$worker.WaitForExit(500) -and $timer.Elapsed.TotalSeconds -lt 8) {
+        $info = Receive-NavResult (Start-NavClient server-info)
+        if ($info.state -eq 'running' -and ($info.idleSeconds -ne 3 -or $info.workingSetBytes -le 0)) {
+            throw 'Missing server diagnostics'
+        }
+    }
+    if (!$worker.HasExited) { throw 'Idle shutdown failed during monitoring' }
+    if ((Receive-NavResult (Start-NavClient server-info)).state -ne 'offline') { throw 'Server still online' }
+    $workerId = $null
+    Assert-NavQuery @{ op = 'status' } 2 reload
+    Write-Output 'CodeNav CLI, batch, MCP, shared session, refresh and shutdown checks passed.'
 } finally {
-    if ($started -and !$server.HasExited) {
+    if ($server -and !$server.HasExited) {
         $server.StandardInput.Close()
         if (!$server.WaitForExit(5000)) { $server.Kill($true) }
     }
-    $server.Dispose()
+    if ($server) { $server.Dispose() }
+    if (Test-Path "$root/AllMods.sln") {
+        $last = Receive-NavResult (Start-NavClient server-stop)
+        if ($last.serverPid) {
+            $remaining = Get-Process -Id $last.serverPid -ErrorAction SilentlyContinue
+            if ($remaining) { [void]$remaining.WaitForExit(10000) }
+        }
+    }
     $target = (Resolve-Path -LiteralPath $root).Path
     if ([IO.Path]::GetDirectoryName($target) -eq $temp -and [IO.Path]::GetFileName($target) -like 'CodeNav-*') {
         Remove-Item -LiteralPath $target -Recurse -Force
